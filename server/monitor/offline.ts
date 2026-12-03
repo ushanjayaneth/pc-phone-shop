@@ -1,0 +1,579 @@
+import {repairInvoiceSettled} from '../../shared/repairs.js';
+import type {Order} from '../../shared/types.js';
+import {z} from 'zod';
+import {drawerDelta, drawerMovementPath, drawerMovementRecord} from '../../shared/drawer-movements.js';
+import {createHash} from 'node:crypto';
+import {CLOUD_MONITOR_KINDS,type CloudChange} from '../../shared/cloud-monitor.js';
+import {supportsOfflineCloudCommand,type OfflineCloudCommit,type OfflineCloudEffect,type OfflineCloudResult,type OfflineCloudState} from '../../shared/offline-cloud.js';
+import {recordKey,type Projection} from './store.js';
+import {catalogKinds,mergeCatalogFields,sameCatalogValue,validateCatalogRecord,validateMovement} from './offline-catalog.js';
+import {assertMediaPayload} from '../../shared/media.js';
+import { lineAmount, validSaleQuantity } from '../../shared/retail.js';
+import {normalizedSerial, warrantyUntil} from '../../shared/electronics.js';
+
+const identifier=z.string().min(1).max(160);
+const row=z.record(z.string(),z.unknown());
+export const offlineCommitSchema=z.object({
+  sourceId:identifier.regex(/^[A-Za-z0-9_-]+$/),deviceId:identifier.regex(/^[A-Za-z0-9_-]+$/),transactionId:identifier,
+  createdAt:z.iso.datetime(),path:z.string().max(300),method:z.enum(['POST','PUT','PATCH','DELETE']),offline:z.boolean().optional(),
+  adminGrant:z.string().max(10000).optional(),
+  changes:z.array(z.object({kind:z.enum(CLOUD_MONITOR_KINDS),id:identifier,branchId:identifier.nullable(),before:row.nullable(),after:row.nullable(),previousPhotoDigest:z.string().regex(/^[a-f0-9]{64}$/).optional()}).strict()).min(1).max(1000),
+}).strict();
+const stable=(value:unknown):string=>value===null||typeof value!=='object'?JSON.stringify(value):Array.isArray(value)?`[${value.map(stable).join(',')}]`:`{${Object.keys(value).sort().map(key=>`${JSON.stringify(key)}:${stable((value as Record<string,unknown>)[key])}`).join(',')}}`;
+const equal=(a:unknown,b:unknown)=>stable(a)===stable(b);
+const fail=(message:string,code='OFFLINE_RECONCILIATION_CONFLICT'):never=>{throw Object.assign(new Error(message),{status:409,code});};
+const check=(value:unknown,message:string,code?:string):void=>{if(!value)fail(message,code);};
+const money=(value:unknown,name:string):number=>{
+  check(Number.isSafeInteger(value)&&Number(value)>=0&&Number(value)<=Number.MAX_SAFE_INTEGER,`${name} is invalid.`,'INVALID_OFFLINE_RECORD');return Number(value);
+};
+const quantity=(value:unknown):number=>{check(typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=1e12,'The offline stock quantity is invalid.','INVALID_OFFLINE_RECORD');return Number(value);};
+const round=(value:number)=>Math.round(value*10000)/10000;
+const without=(value:Record<string,unknown>,keys:string[])=>Object.fromEntries(Object.entries(value).filter(([key])=>!keys.includes(key)));
+const immutable=(before:Record<string,unknown>,after:Record<string,unknown>,allowed:string[],message:string)=>check(equal(without(before,allowed),without(after,allowed)),message,'INVALID_OFFLINE_RECORD');
+
+export function offlineCloudState(projection:Projection):OfflineCloudState {
+  // Only business rows are exported. Credentials, server command deduplication,
+  // bearer grants and server metadata never enter the browser replica.
+  return {sourceId:projection.source.sourceId,cloudVersion:projection.source.dataVersion??0,records:Object.values(projection.records).filter(row=>row.kind!=='media'),metadata:{
+    settings:projection.metadata.settings,
+    activeBranchId:String(projection.metadata.activeBranchId??Object.values(projection.records).find(value=>value.kind==='branch')?.id??'b1'),
+    deviceId:projection.source.sourceId,
+  }};
+}
+
+function validateOrder(value:Record<string,unknown>,allowOverpayment=false) {
+  check(typeof value.id==='string'&&typeof value.number==='string'&&typeof value.branchId==='string','Offline bill identity is invalid.','INVALID_OFFLINE_RECORD');
+  check(value.priceMode===undefined||['retail','wholesale'].includes(String(value.priceMode)),'Offline price mode is invalid.','INVALID_OFFLINE_RECORD');
+  check(['dine-in','takeaway','delivery'].includes(String(value.type))&&['new','preparing','ready','served','completed','cancelled'].includes(String(value.status)),'Offline bill status is invalid.','INVALID_OFFLINE_RECORD');
+  const lines=value.lines as Record<string,unknown>[];
+  check(Array.isArray(lines)&&lines.length>0&&lines.length<=100,'Offline bill lines are invalid.','INVALID_OFFLINE_RECORD');
+  let subtotal=0,discounts=0;
+  for(const line of lines){
+    check(validSaleQuantity(Number(line.quantity),String(line.saleUnit??'pcs')),'Offline line quantity is invalid.','INVALID_OFFLINE_RECORD');
+    const gross=lineAmount(money(line.unitPrice,'Unit price'),Number(line.quantity)),discount=money(line.discount??0,'Line discount');
+    check(Number.isSafeInteger(gross)&&discount<=gross&&line.lineTotal===gross-discount,'Offline line total is invalid.','INVALID_OFFLINE_RECORD');
+    if(line.unitCost!==undefined)money(line.unitCost,'Captured unit cost');
+    if(line.totalCost!==undefined)money(line.totalCost,'Captured line cost');
+    if(line.devices!==undefined){
+      check(Array.isArray(line.devices)&&line.devices.length===line.quantity,'The serialized bill quantity does not match its devices.','INVALID_OFFLINE_RECORD');
+      const devices=line.devices as Record<string,unknown>[];
+      check(devices.every(device=>typeof device.deviceId==='string'&&typeof device.serial==='string'&&typeof device.imei==='string'&&typeof device.imei2==='string'&&['new','used','refurbished'].includes(String(device.condition))&&Number.isInteger(device.warrantyMonths)&&Number(device.warrantyMonths)>=0&&Number(device.warrantyMonths)<=120&&(device.warrantyUntil===null||z.iso.date().safeParse(device.warrantyUntil).success)),'The serialized invoice snapshot is invalid.','INVALID_OFFLINE_RECORD');
+    }
+    if(line.service!==undefined)check(z.object({reference:z.string().max(160),phone:z.string().max(30)}).strict().safeParse(line.service).success,'The service details on this bill are invalid.','INVALID_OFFLINE_RECORD');
+    subtotal+=gross;discounts+=discount;
+  }
+  const discount=money(value.discount,'Bill discount'),cart=money(value.cartDiscount??discount-discounts,'Cart discount');
+  const deviceIds=lines.flatMap(line=>(line.devices??[]) as Record<string,unknown>[]).map(device=>device.deviceId);
+  check(new Set(deviceIds).size===deviceIds.length,'A bill cannot sell the same serial or IMEI twice.','INVALID_OFFLINE_RECORD');
+  check(value.subtotal===subtotal&&discount===discounts+cart&&discount<=subtotal,'Offline discounts do not balance.','INVALID_OFFLINE_RECORD');
+  const total=money(value.total,'Bill total');
+  check(total===subtotal-discount+money(value.tax,'Tax')+money(value.serviceCharge,'Service charge'),'Offline bill total does not balance.','INVALID_OFFLINE_RECORD');
+  const payments=value.payments as Record<string,unknown>[];
+  check(Array.isArray(payments)&&payments.length<=1000,'Offline payments are invalid.','INVALID_OFFLINE_RECORD');
+  const ids=new Set<string>();let paid=0;
+  for(const payment of payments){
+    check(typeof payment.id==='string'&&!ids.has(payment.id)&&payment.orderId===value.id,'Offline payment identity is invalid.','INVALID_OFFLINE_RECORD');ids.add(String(payment.id));
+    check(['cash','card','qr','credit'].includes(String(payment.method)),'Offline payment method is invalid.','INVALID_OFFLINE_RECORD');
+    const amount=money(payment.amount,'Payment amount'),received=money(payment.received,'Received amount'),change=money(payment.change,'Cash change');
+    check(amount>0&&(payment.method==='cash'?received>=amount&&change===received-amount:received===amount&&change===0),'Offline payment does not balance.','INVALID_OFFLINE_RECORD');
+    paid+=amount;
+  }
+  check(value.paid===paid&&(allowOverpayment||paid<=total)&&money(value.refunded,'Refund amount')<=paid,'Offline payment totals are invalid.','INVALID_OFFLINE_RECORD');
+  check(Number.isSafeInteger(value.version)&&Number(value.version)>0,'Offline bill version is invalid.','INVALID_OFFLINE_RECORD');
+}
+
+const allowedKinds=new Set(['drawerMovement','order','inventory','movement','credit','customer','shift','audit','held','table','expense','refund','category','menu','recipe','settings','supplier','supplierPayment','purchase','production','media','employee','attendance','staffTransaction','payroll','deviceUnit','deviceEvent','repairJob']);
+const appendKinds=new Set(['drawerMovement','movement','credit','audit','expense','refund','purchase','production','media','supplierPayment','staffTransaction','payroll','deviceEvent']);
+const orderMutable=['payments','paid','refunded','paymentStatus','status','updatedAt','version','customerId'];
+function commandKinds(path:string):Set<string> {
+  if(path.startsWith('/devices/units'))return new Set(['deviceUnit','deviceEvent','inventory','movement','purchase','supplier','audit']);
+  if(path.startsWith('/repairs/jobs'))return new Set(['repairJob','customer','audit']);
+  if(path.startsWith('/hr/employees'))return new Set(['employee','audit']);
+  if(path==='/hr/attendance')return new Set(['attendance','audit']);
+  if(path==='/hr/transactions')return new Set(['staffTransaction','shift','audit']);
+  if(path==='/hr/payroll')return new Set(['payroll','staffTransaction','expense','shift','audit']);
+  if(path==='/media')return new Set(['media','audit']);
+  if(path.startsWith('/categories'))return new Set(['category','audit']);
+  if(/^\/menu\/[^/]+\/recipe$/.test(path))return new Set(['recipe','audit']);
+  if(path.startsWith('/menu'))return new Set(['menu','audit']);
+  if(path.startsWith('/inventory'))return new Set(['inventory','movement','audit']);
+  if(path==='/production')return new Set(['production','inventory','movement','audit']);
+  if(path==='/purchases')return new Set(['purchase','inventory','movement','supplier','audit']);
+  if(path==='/suppliers')return new Set(['supplier','audit']);
+  if(/^\/suppliers\/[^/]+\/payments$/.test(path))return new Set(['supplier','supplierPayment','shift','audit']);
+  if(path==='/settings')return new Set(['settings','audit']);
+  if(path==='/orders')return new Set(['order','inventory','movement','audit','held','table','deviceUnit','deviceEvent','repairJob']);
+  if(/\/payments$/.test(path))return new Set(['order','shift','customer','credit','audit','table']);
+  if(/\/refunds$/.test(path))return new Set(['order','shift','customer','credit','refund','audit']);
+  if(/\/status$/.test(path))return new Set(['order','audit','table']);
+  if(path==='/customers')return new Set(['customer','audit']);
+  if(/\/collections$/.test(path))return new Set(['customer','credit','shift','audit']);
+  if(drawerMovementPath.test(path))return new Set(['drawerMovement','shift']);
+  if(path.startsWith('/shifts/'))return new Set(['shift','audit']);
+  if(path==='/expenses')return new Set(['expense','shift','audit']);
+  return new Set(['held','audit']);
+}
+
+/** Reconcile physical transactions, never replace a device's whole snapshot. */
+export function applyOfflineCommit(projection:Projection,input:OfflineCloudCommit):Omit<OfflineCloudResult,'cloudVersion'> {
+  check(supportsOfflineCloudCommand(input.path,input.method),'This action needs an online cloud connection.','OFFLINE_OPERATION_FORBIDDEN');
+  const path=input.path.split('?')[0].replace(/\/$/,'')||'/';
+  const keys=new Set<string>(),warnings:string[]=[],routeKinds=commandKinds(path);
+  const warn=(message:string)=>{if(!warnings.includes(message))warnings.push(message);};
+  const get=(kind:string,id:string)=>projection.records[recordKey(kind,id)]?.value??(kind==='settings'?projection.metadata.settings as Record<string,unknown>|undefined:undefined);
+  const put=(effect:OfflineCloudEffect,value:Record<string,unknown>)=>{
+    projection.records[recordKey(effect.kind,effect.id)]={kind:effect.kind,id:effect.id,branchId:effect.branchId,value};
+    if(effect.kind==='settings'){projection.metadata.settings=value;projection.source.businessName=String(value.businessName);}
+  };
+  const created=Date.parse(input.createdAt);
+  check(Number.isFinite(created),'Offline transaction time is invalid.','INVALID_OFFLINE_RECORD');
+  const editWriter=JSON.stringify([input.deviceId,input.transactionId]);
+  type FieldClock={time:number;writer:string};
+  const clocks=(projection.metadata.offlineCatalogFieldClocks??{}) as Record<string,Record<string,FieldClock>>;
+  const conflicts:Record<string,unknown>[]=[];
+  const mergeFields=(effect:OfflineCloudEffect,current:Record<string,unknown>,excluded:string[]=[])=>{
+    const before=effect.before!,after=effect.after!,key=recordKey(effect.kind,effect.id),fieldClocks=clocks[key]??{};
+    const next=mergeCatalogFields(effect.kind,before,after,current,excluded,input.offline?field=>{
+      const previous=fieldClocks[field]??{time:Date.parse(String(current.updatedAt??projection.source.updatedAt)),writer:''};
+      const useIncoming=created>previous.time||created===previous.time&&editWriter>previous.writer;
+      warn(`The ${effect.kind} ${field} changed on another device. The later field edit was kept; both values are recorded in the sync review log.`);
+      conflicts.push({kind:effect.kind,id:effect.id,field,existing:current[field]??null,proposed:after[field]??null,kept:useIncoming?'proposed':'existing',existingEdit:new Date(previous.time).toISOString(),proposedEdit:input.createdAt});
+      return useIncoming;
+    }:undefined);
+    for(const field of new Set([...Object.keys(before),...Object.keys(after)])){
+      if(excluded.includes(field)||sameCatalogValue(before[field],after[field])||!sameCatalogValue(next[field],after[field]))continue;
+      fieldClocks[field]={time:created,writer:editWriter};
+    }
+    clocks[key]=fieldClocks;projection.metadata.offlineCatalogFieldClocks=clocks;return next;
+  };
+  for(const effect of input.changes){
+    const key=recordKey(effect.kind,effect.id);
+    check(!keys.has(key),'An offline transaction contains duplicate record effects.','INVALID_OFFLINE_RECORD');keys.add(key);
+    check(allowedKinds.has(effect.kind),'This kind of record cannot be changed by offline billing.','OFFLINE_OPERATION_FORBIDDEN');
+    check(routeKinds.has(effect.kind),'An offline command contains unrelated record changes.','OFFLINE_OPERATION_FORBIDDEN');
+    check(effect.after!==null||effect.kind==='category'&&input.method==='DELETE','Offline billing cannot delete business history.','OFFLINE_OPERATION_FORBIDDEN');
+    const menuUpdate=effect.kind==='menu'&&input.method==='PATCH'&&Boolean(effect.before&&effect.after);
+    if(effect.previousPhotoDigest)check(menuUpdate&&!Object.hasOwn(effect.before!,'image'),
+      'The saved product photo reference is invalid.','INVALID_OFFLINE_RECORD');
+    for(const value of [effect.before,effect.after])if(value){
+      check(effect.kind==='settings'?effect.id==='settings':value.id===effect.id,'Offline record identity does not match.','INVALID_OFFLINE_RECORD');
+      check((value.branchId??null)===effect.branchId,'Offline record branch does not match.','INVALID_OFFLINE_RECORD');
+      const preservePhoto=menuUpdate&&(value===effect.before|| (effect.previousPhotoDigest
+        ? !Object.hasOwn(value,'image') : equal(value.image,effect.before!.image)));
+      validateCatalogRecord(effect.kind,value,preservePhoto);
+    }
+    if(effect.branchId)check(get('branch',effect.branchId),'The branch for this offline transaction no longer exists.');
+    if(effect.kind==='order'){
+      if(effect.before)validateOrder(effect.before,true);
+      validateOrder(effect.after!,Boolean(effect.before&&Number(effect.before.paid)>Number(effect.before.total)));
+    }
+    if(effect.kind==='deviceUnit'||effect.kind==='repairJob'){
+      const current=get(effect.kind,effect.id);
+      check(effect.before?current&&equal(current,effect.before):!current,
+        effect.kind==='deviceUnit'?'This serial or IMEI changed on another register. Review the current device before syncing.':'This repair changed or was invoiced on another register. Review the current job before syncing.',
+        effect.kind==='deviceUnit'?'DEVICE_VERSION_CONFLICT':'REPAIR_VERSION_CONFLICT');
+    }
+  }
+  const drawerMatch=path.match(drawerMovementPath);
+  const branchCash=new Map<string,number>();
+  const cash=(branchId:string|null,amount:number)=>{if(branchId)branchCash.set(branchId,(branchCash.get(branchId)??0)+amount);};
+  for(const effect of input.changes){
+    const after=effect.after,before=effect.before;if(!after)continue;
+    if(effect.kind==='order'){
+      const prior=(before?.payments??[]) as Record<string,unknown>[];
+      for(const payment of after.payments as Record<string,unknown>[])if(payment.method==='cash'&&!prior.some(value=>value.id===payment.id))cash(effect.branchId,Number(payment.amount));
+    }
+    if(effect.kind==='credit'&&after.type==='collection'&&after.method==='cash')cash(effect.branchId,money(after.amount,'Collection amount'));
+    if(effect.kind==='expense'&&after.paymentMethod==='cash')cash(effect.branchId,-money(after.amount,'Expense amount'));
+    if(effect.kind==='supplierPayment'&&after.method==='cash')cash(effect.branchId,-money(after.amount,'Supplier payment amount'));
+    if(effect.kind==='staffTransaction'&&after.method==='cash')cash(effect.branchId,(after.direction==='issued'?-1:1)*money(after.amount,'Staff account amount'));
+    if(effect.kind==='payroll'&&after.method==='cash'&&Number(after.net)>0)cash(effect.branchId,-money(after.net,'Net salary'));
+    if(effect.kind==='refund'&&after.method==='cash')cash(effect.branchId,-money(after.amount,'Refund amount'));
+    if(effect.kind==='movement')check(input.changes.some(value=>value.kind==='inventory'&&value.id===after.itemId),'A stock movement is missing its inventory change.','INVALID_OFFLINE_RECORD');
+  }
+  if(drawerMatch){
+    const movement=input.changes.find(effect=>effect.kind==='drawerMovement');
+    const shift=input.changes.find(effect=>effect.kind==='shift');
+    const record=drawerMovementRecord.safeParse(movement?.after);
+    check(input.changes.length===2&&record.success&&movement?.before===null&&shift?.id===drawerMatch[1]&&
+      shift.before?.status==='open'&&shift.after?.status==='open',
+      'A cash movement requires a reason and exactly one open drawer change.', 'INVALID_OFFLINE_RECORD');
+    if(!record.success||!shift||!shift.before||!shift.after)throw new Error('Invalid drawer movement.');
+    check(record.data.shiftId===shift.id&&record.data.branchId===shift.branchId&&record.data.reason===movement?.after?.reason,
+      'The cash movement does not match this drawer.', 'INVALID_OFFLINE_RECORD');
+    immutable(shift.before,shift.after,['expectedCash'],'A cash movement cannot edit the shift.');
+    check(Number.isSafeInteger(shift.before.expectedCash)&&Number.isSafeInteger(shift.after.expectedCash)&&
+      (record.data.direction==='in'||Number(shift.after.expectedCash)>=0),
+      'The offline cash drawer balance is invalid.', 'INVALID_OFFLINE_RECORD');
+    cash(shift.branchId,drawerDelta(record.data));
+  }
+  for(const [branchId,amount] of branchCash){
+    const shifts=input.changes.filter(value=>value.kind==='shift'&&value.branchId===branchId&&value.before);
+    check(shifts.length===1&&Number(shifts[0].after!.expectedCash)-Number(shifts[0].before!.expectedCash)===amount,'The offline cash payment does not match the recorded drawer change.','INVALID_OFFLINE_RECORD');
+  }
+  for(const effect of input.changes.filter(value=>value.kind==='shift'&&value.before))check(Number(effect.after!.expectedCash)-Number(effect.before!.expectedCash)===(branchCash.get(effect.branchId!)??0),'The offline drawer change has no matching cash transaction.','INVALID_OFFLINE_RECORD');
+  // Financial receipts and movement logs are immutable and their IDs are unique
+  // across devices. An occupied ID is never silently overwritten.
+  for(const effect of input.changes.filter(value=>appendKinds.has(value.kind))){
+    check(effect.before===null,'An offline ledger entry cannot replace earlier history.','INVALID_OFFLINE_RECORD');
+    const existing=get(effect.kind,effect.id);
+    check(!existing,`The ${effect.kind} entry already exists with a different transaction.`);
+    const value=effect.after!;
+    if(effect.kind==='media'){
+      let photo;
+      try{photo=assertMediaPayload(value);}catch(error){return fail((error as Error).message,'INVALID_OFFLINE_RECORD');}
+      check(photo.byteLength<=450_000,'Compress product photos to at most 450 KB before syncing.','INVALID_OFFLINE_RECORD');
+      check(z.iso.datetime().safeParse(value.createdAt).success,'The product photo timestamp is invalid.','INVALID_OFFLINE_RECORD');
+      // The handler stores immutable photo bytes outside the business projection,
+      // so every subsequent bill CAS does not retransmit the image library.
+      continue;
+    }
+    if(['credit','expense','refund'].includes(effect.kind))check(money(value.amount,'Ledger amount')>0,'The ledger amount must be positive.','INVALID_OFFLINE_RECORD');
+    if(effect.kind==='credit')check(['sale','collection','refund'].includes(String(value.type))&&typeof value.customerId==='string'&&(value.type==='collection'?['cash','card','qr'].includes(String(value.method)):value.method==='credit'&&typeof value.orderId==='string'),'The Customer Loan entry is invalid.','INVALID_OFFLINE_RECORD');
+    if(effect.kind==='movement')validateMovement(effect,path);
+    if(effect.kind==='purchase'){
+      const duplicate=Object.values(projection.records).some(row=>row.kind==='purchase'&&row.branchId===effect.branchId&&row.value.supplierId===value.supplierId&&String(row.value.invoiceNumber).toLowerCase()===String(value.invoiceNumber).toLowerCase());
+      check(!duplicate,'This supplier invoice has already been received. The pending receipt remains saved for review.','DUPLICATE_INVOICE');
+    }
+    put(effect,value);
+  }
+  for(const effect of input.changes.filter(value=>!appendKinds.has(value.kind))){
+    const before=effect.before,after=effect.after!,current=get(effect.kind,effect.id);
+    if(catalogKinds.has(effect.kind)){
+      if(!after){
+        check(effect.kind==='category'&&before&&current&&equal(current,before),'This category changed on another device. The pending deletion is still saved.','OFFLINE_CATALOG_CONFLICT');
+        check(!Object.values(projection.records).some(row=>row.kind==='menu'&&row.value.categoryId===effect.id),'Move this category\'s products before deleting it.','CATEGORY_IN_USE');
+        delete projection.records[recordKey(effect.kind,effect.id)];continue;
+      }
+      if(!before){check(!current,`The offline ${effect.kind} ID already exists.`);put(effect,after);}
+      else {
+        check(current,`The offline ${effect.kind} record no longer exists.`);
+        if(effect.kind==='supplier'){
+          immutable(before,after,['balance'],'Purchases cannot edit supplier contact details.');
+          const added=money(after.balance,'Supplier balance')-money(before.balance,'Previous supplier balance');
+          const received=input.changes.filter(value=>value.kind==='purchase'&&value.after?.supplierId===effect.id).reduce((sum,value)=>sum+Number(value.after!.total),0);
+          const paid=input.changes.filter(value=>value.kind==='supplierPayment'&&value.after?.supplierId===effect.id).reduce((sum,value)=>sum+Number(value.after!.amount),0);
+          check(added===received-paid,'The supplier balance does not match receipts and payments.','INVALID_OFFLINE_RECORD');
+          const balance=money(current!.balance,'Current supplier balance')+added;
+          if(!input.offline)check(balance>=0,'This supplier balance changed. Review the payment before saving.','SUPPLIER_BALANCE_CONFLICT');
+          if(balance<0)warn('Supplier payments from offline devices exceeded the outstanding balance. All payments were preserved; review the supplier account.');
+          put(effect,{...current!,balance:Math.max(0,balance)});
+        }else {
+          let edit=effect;
+          if(effect.previousPhotoDigest){
+            const photo=current!.image;
+            const previous=typeof photo==='string'&&createHash('sha256').update(photo).digest('hex')===effect.previousPhotoDigest
+              ? photo : effect.previousPhotoDigest;
+            edit={...effect,before:{...before,image:previous},after:Object.hasOwn(after,'image')?after:{...after,image:previous}};
+          }
+          const merged=mergeFields(edit,current!);
+          validateCatalogRecord(effect.kind,merged,effect.kind==='menu'&&equal(merged.image,current!.image));
+          put(effect,merged);
+        }
+      }
+      continue;
+    }
+    if(!before){
+      check(!current,`The offline ${effect.kind} ID already exists.`);
+      check(['order','customer','shift','held','inventory','deviceUnit','repairJob'].includes(effect.kind),'This offline operation cannot create this kind of record.','OFFLINE_OPERATION_FORBIDDEN');
+      if(effect.kind==='deviceUnit')check(path==='/devices/units'&&after.status==='in-stock'&&after.orderId===null&&after.soldAt===null&&after.warrantyUntil===null,'A received device cannot start with a sale assignment.','INVALID_OFFLINE_RECORD');
+      if(effect.kind==='repairJob')check(path==='/repairs/jobs'&&after.status==='received'&&after.version===1&&after.invoiceOrderId===null,'A new repair must start received and unbilled.','INVALID_OFFLINE_RECORD');
+      if(effect.kind==='inventory'){
+        const movements=input.changes.filter(value=>value.kind==='movement'&&value.after?.itemId===effect.id).reduce((sum,value)=>sum+Number(value.after!.quantity),0);
+        check(['/inventory','/devices/units'].includes(path)&&Number(after.quantity)>=0&&Math.abs(Number(after.quantity)-round(movements))<0.00001,'Opening stock must match its stock movement ledger.','INVALID_OFFLINE_RECORD');
+      }
+      if(effect.kind==='customer'){
+        for(const field of ['visits','spent','balance','points'])money(after[field],`Customer ${field}`);
+        const phone=String(after.phone??'').replace(/[^\d+]/g,'');
+        const duplicate=phone&&Object.values(projection.records).some(row=>row.kind==='customer'&&String(row.value.phone??'').replace(/[^\d+]/g,'')===phone);
+        if(duplicate){
+          if(!input.offline)fail('A customer with this phone number already exists. Select the existing customer.','DUPLICATE_CUSTOMER');
+          warn('A customer with the same phone number was added on another offline device. Both customer records and their loan histories were preserved for review.');
+        }
+      }
+      if(effect.kind==='shift'){
+        check(after.status==='open'&&after.expectedCash===after.openingFloat,'The offline opening float is invalid.','INVALID_OFFLINE_RECORD');money(after.openingFloat,'Opening float');
+        if(Object.values(projection.records).some(row=>row.kind==='shift'&&row.branchId===effect.branchId&&row.value.status==='open')){
+          if(!input.offline)fail('A cash shift is already open in this branch.','SHIFT_ALREADY_OPEN');
+          warn('Another device also opened a shift while this device was offline. Reconcile both cash drawers at day end.');
+        }
+      }
+      put(effect,after);continue;
+    }
+    check(current,`The offline ${effect.kind} record no longer exists.`);
+    if(effect.kind==='deviceUnit'){
+      const profile=['serial','imei','imei2','condition','color','specification','unitCost','warrantyMonths','updatedAt'];
+      const state=['status','orderId','soldAt','warrantyUntil','updatedAt'];
+      check(Date.parse(String(after.updatedAt))>Date.parse(String(before.updatedAt)),'Device changes must advance the record timestamp.','INVALID_OFFLINE_RECORD');
+      if(path==='/orders'){
+        immutable(before,after,state,'A sale cannot change a device profile or cost.');
+        check(before.status==='in-stock'&&after.status==='sold'&&typeof after.orderId==='string'&&typeof after.soldAt==='string','Only an available device can be sold.','DEVICE_UNAVAILABLE');
+      }else if(/^\/devices\/units\/[^/]+$/.test(path)){
+        immutable(before,after,profile,'Device profile edits cannot change its product or sale assignment.');
+        check(before.status==='in-stock'&&after.status==='in-stock','Only an unsold device can be edited.','DEVICE_ALREADY_SOLD');
+      }else{
+        immutable(before,after,state,'Device returns and adjustments cannot change the device profile.');
+        const operation=path.split('/').at(-1);
+        check(operation==='return'?before.status==='sold'&&['in-stock','damaged'].includes(String(after.status)):operation==='writeoff'?before.status==='in-stock'&&after.status==='damaged':operation==='recover'&&before.status==='damaged'&&after.status==='in-stock','The device status change does not match this action.','INVALID_OFFLINE_RECORD');
+        if(after.status==='damaged')check(['orderId','soldAt','warrantyUntil'].every(key=>after[key]===before[key]),'Damaged devices must preserve their sale history.','INVALID_OFFLINE_RECORD');
+      }
+      if(after.status==='in-stock')check(after.orderId===null&&after.soldAt===null&&after.warrantyUntil===null,'An available device cannot retain a sale assignment.','INVALID_OFFLINE_RECORD');
+      put(effect,after);
+    }else if(effect.kind==='repairJob'){
+      immutable(before,after,['customerId','customerName','customerPhone','device','serial','issue','accessories','labourCharge','status','technician','invoiceOrderId','version','updatedAt'],'Repair edits cannot change job identity or intake history.');
+      check(after.version===Number(before.version)+1,'The repair version is invalid.','INVALID_OFFLINE_RECORD');
+      if(before.invoiceOrderId)immutable(before,after,['status','technician','version','updatedAt'],'An invoiced repair cannot change customer, device, labour or invoice.');
+      if(path!=='/orders'&&(before.status==='collected'||before.status==='cancelled')){
+        const allowed=['version','updatedAt'];
+        check(equal(without(before,allowed),without(after,allowed)),'A closed repair is read-only. Create a new intake for further work.','REPAIR_CLOSED');
+      }
+      if(path==='/orders'){
+        immutable(before,after,['invoiceOrderId','version','updatedAt'],'Checkout can only link the repair invoice.');
+        check(!before.invoiceOrderId&&typeof after.invoiceOrderId==='string'&&!['cancelled','collected'].includes(String(before.status)),'This repair is already billed or closed.','REPAIR_ALREADY_BILLED');
+      }
+      put(effect,after);
+    }else if(effect.kind==='inventory'){
+      immutable(before,after,['quantity','updatedAt','minimum','unitCost','supplierId','expiryDate'],'Offline stock transactions cannot change stock units or product links.');
+      check(['unit','category','menuItemId'].every(key=>equal(before[key],current![key])),'Stock units or product links changed. Review this pending transaction.');
+      const delta=round(quantity(after.quantity)-quantity(before.quantity));
+      const movements=input.changes.filter(value=>value.kind==='movement'&&value.after?.itemId===effect.id).reduce((sum,value)=>sum+Number(value.after!.quantity),0);
+      check(Math.abs(delta-round(movements))<0.00001,'The stock quantity change does not match its movement ledger.','INVALID_OFFLINE_RECORD');
+      const next=round(quantity(current!.quantity)+delta);
+      const serialized=get('menu',String(after.menuItemId))?.tracking==='serial';
+      if(serialized)check(next>=0,'A serialized unit is no longer available.','DEVICE_UNAVAILABLE');
+      if(!input.offline)check(next>=0,`Insufficient ${String(current!.name??effect.id)}: ${String(current!.quantity)} ${String(current!.unit??'')} available.`,'INSUFFICIENT_STOCK');
+      const received=input.changes.filter(value=>value.kind==='purchase').flatMap(value=>(value.after!.lines as Record<string,unknown>[]).filter(line=>line.itemId===effect.id));
+      const batches=input.changes.filter(value=>value.kind==='production'&&value.after!.menuItemId===after.menuItemId&&delta>0);
+      let updated=mergeFields(effect,current!,['quantity','updatedAt',...(received.length||batches.length||serialized?['unitCost','supplierId']:[])]);
+      if(received.length||batches.length){
+        const incoming=received.length?received.reduce((sum,line)=>sum+Number(line.quantity),0):batches.reduce((sum,value)=>sum+Number(value.after!.quantity),0);
+        const cost=received.length?received.reduce((sum,line)=>sum+Number(line.total),0):batches.reduce((sum,value)=>sum+Number(value.after!.cost),0);
+        check(incoming>0&&Math.abs(round(incoming)-delta)<0.00001,'Incoming stock does not match its purchase or production ledger.','INVALID_OFFLINE_RECORD');
+        const valuedQuantity=Math.max(0,Number(current!.quantity));
+        updated={...updated,unitCost:Math.round((valuedQuantity*Number(current!.unitCost)+cost)/(valuedQuantity+incoming))};
+        if(received.length)updated.supplierId=after.supplierId;
+      }
+      put(effect,{...updated,quantity:next,updatedAt:after.updatedAt});
+      if(next<0)warn(`${String(current!.name??effect.id)} is below zero after offline sales. Count and adjust actual stock.`);
+    }else if(effect.kind==='shift'){
+      immutable(before,after,['expectedCash','status','closedAt','countedCash','variance'],'Offline billing cannot change the opening cash float.');
+      const delta=drawerMatch
+        ? Number(after.expectedCash)-Number(before.expectedCash)
+        : money(after.expectedCash,'Expected cash')-money(before.expectedCash,'Previous expected cash');
+      if(drawerMatch&&!input.offline)check(current!.status==='open','This shift is already closed.','SHIFT_CLOSED');
+      const expectedCash=Number(current!.expectedCash)+delta;
+      check(Number.isSafeInteger(expectedCash),'The merged drawer balance is invalid.','INVALID_OFFLINE_RECORD');
+      if(!input.offline&&(!drawerMatch||delta<0))check(expectedCash>=0,'The cash drawer does not contain enough recorded cash.','INSUFFICIENT_CASH');
+      const closes=before.status!==after.status;
+      if(closes)check(after.status==='closed','An offline command cannot reopen a closed shift.','INVALID_OFFLINE_RECORD');
+      if(closes&&current!.status==='closed'&&!equal(current!.countedCash,after.countedCash))warn('This shift was closed on another device. Both recorded cash counts require review.');
+      if(current!.status==='closed'&&delta!==0)warn('Offline cash transactions reached an already closed shift. Its expected cash and variance have been recalculated.');
+      if(expectedCash<0)warn('The recorded cash drawer balance is below zero after offline transactions. Reconcile the drawer.');
+      const closing=closes&&current!.status!=='closed'?{status:after.status,closedAt:after.closedAt,countedCash:after.countedCash}:{};
+      const next:Record<string,unknown>={...current!,...closing,expectedCash};
+      if(next.status==='closed')next.variance=Number(next.countedCash)-expectedCash;
+      put(effect,next);
+    }else if(effect.kind==='customer'){
+      immutable(before,after,['visits','spent','points','balance'],'Offline billing cannot change an existing customer profile.');
+      const next={...current!};
+      for(const field of ['visits','spent','points']){
+        const value=money(current![field],`Customer ${field}`)+money(after[field],`Customer ${field}`)-money(before[field],`Previous customer ${field}`);
+        check(Number.isSafeInteger(value),'Merged customer counters are invalid.','INVALID_OFFLINE_RECORD');next[field]=Math.max(0,value);
+      }
+      put(effect,next);
+    }else if(effect.kind==='order'){
+      if(!input.offline)check(current!.version===before.version,'This order changed on another device. Refresh before trying again.','VERSION_CONFLICT');
+      immutable(before,after,orderMutable,'Offline billing cannot reprice or replace an existing bill.');
+      immutable(before,current!,orderMutable,'This bill changed before the pending transaction was uploaded.');
+      const previous=before.payments as Record<string,unknown>[],payments=after.payments as Record<string,unknown>[],existing=current!.payments as Record<string,unknown>[];
+      check(previous.every(value=>payments.some(next=>next.id===value.id&&equal(next,value))),'Offline billing cannot remove or edit earlier payments.','INVALID_OFFLINE_RECORD');
+      const additions=payments.filter(value=>!previous.some(old=>old.id===value.id));
+      for(const value of additions)check(!existing.some(old=>old.id===value.id),'This payment ID was already used by another transaction.');
+      const merged=[...existing,...additions],paid=merged.reduce((sum,value)=>sum+Number(value.amount),0);
+      const refunded=Number(current!.refunded)+Number(after.refunded)-Number(before.refunded);
+      check(Number.isSafeInteger(paid)&&Number.isSafeInteger(refunded)&&refunded>=0&&refunded<=paid,'The merged payment/refund balance is invalid.','INVALID_OFFLINE_RECORD');
+      let status=String(current!.status);
+      const progress=['new','preparing','ready','served','completed'];
+      if(after.status!==before.status){
+        if(after.status==='cancelled'){
+          if(paid===refunded)status='cancelled';else warn('An offline cancellation reached a bill with another payment. The payment and bill have been preserved for review.');
+        }else if(status==='cancelled')warn('An offline payment or preparation update reached a cancelled bill. Its financial history has been preserved for review.');
+        else if(progress.indexOf(String(after.status))>progress.indexOf(status))status=String(after.status);
+      }
+      const oldCustomer=current!.customerId;
+      check(!oldCustomer||!after.customerId||oldCustomer===after.customerId,'This bill was assigned to a different customer on another device.');
+      const customerId=oldCustomer??after.customerId;
+      const paymentStatus=refunded>0?(refunded===paid?'refunded':'partial'):paid>=Number(current!.total)?'paid':paid>0?'partial':'unpaid';
+      if(paid>Number(current!.total))warn('This bill received payments on more than one offline device. All payments were preserved; review the overpayment.');
+      put(effect,{...current!,customerId,payments:merged,paid,refunded,paymentStatus,status,updatedAt:after.updatedAt,version:Number(current!.version)+1});
+    }else if(effect.kind==='table'){
+      immutable(before,after,['status','orderId'],'Offline billing cannot change table setup.');
+      if(equal(current,before))put(effect,after);
+      else {
+        if(!input.offline)fail('This table changed on another device. Select the current table before confirming.','TABLE_CONFLICT');
+        warn('A table was used by another device while offline. The existing table assignment was preserved; the sale is still saved.');
+      }
+    }else if(effect.kind==='held'){
+      if(equal(current,before))put(effect,after);
+      else if(after.status==='resumed'){
+        if(!input.offline)fail('This held bill changed on another device. Reload it before confirming.','HELD_BILL_CONFLICT');
+        warn('A held bill changed on another device. Its current version was preserved; the offline sale is saved separately.');
+      }
+      else fail('This held bill changed on another device. Review the pending offline change.');
+    }else fail('This record cannot be updated by offline billing.','OFFLINE_OPERATION_FORBIDDEN');
+  }
+  // Verify append references only after all new customers/orders have been added.
+  for(const effect of input.changes){
+    const value=effect.after;if(!value)continue;
+    if(effect.kind==='category'){
+      const duplicate=Object.values(projection.records).some(row=>row.kind==='category'&&row.id!==effect.id&&String(row.value.name).toLowerCase()===String(value.name).toLowerCase());
+      if(duplicate){
+        if(!input.offline||effect.before)fail('A category with this name already exists. Review the pending category edit.','DUPLICATE_CATEGORY');
+        warn('The same category name was created on two offline devices. Both categories and their products were preserved. Rename one category when convenient.');
+      }
+    }
+    if(effect.kind==='menu'){
+      check(get('category',String(value.categoryId)),'The category for this product is unavailable.');
+      if(value.saleUnit)check(!Object.values(projection.records).some(row=>row.kind==='inventory'&&row.value.menuItemId===effect.id&&row.value.unit!==value.saleUnit),'Stock and sale units must match.','STOCK_UNIT_CONFLICT');
+      const others=Object.values(projection.records).filter(row=>row.kind==='menu'&&row.id!==effect.id);
+      if(value.barcode)check(!others.some(row=>row.value.barcode===value.barcode),'This barcode was assigned to another product. The pending product remains saved for review.','DUPLICATE_BARCODE');
+      if(value.sku)check(!others.some(row=>String(row.value.sku??'').toUpperCase()===String(value.sku).toUpperCase()),'This SKU was assigned to another product. The pending product remains saved for review.','DUPLICATE_SKU');
+      if(effect.before&&(effect.before.tracking??'quantity')!==(value.tracking??'quantity'))check(!Object.values(projection.records).some(row=>row.kind==='deviceUnit'&&row.value.menuItemId===effect.id)&&Object.values(projection.records).filter(row=>row.kind==='inventory'&&row.value.menuItemId===effect.id).every(row=>row.value.quantity===0),'Create a separate product instead of changing tracking after stock was registered.','TRACKING_CONFLICT');
+    }
+    if(effect.kind==='recipe'){
+      check(get('menu',effect.id),'The product for this recipe is unavailable.');
+      for(const line of value.ingredients as Record<string,unknown>[])check(Object.values(projection.records).some(row=>row.kind==='inventory'&&['ingredient','packaging'].includes(String(row.value.category))&&(row.id===line.key||row.id===`${row.branchId}-${String(line.key)}`)),'An offline recipe refers to an unconfigured ingredient.','INVALID_OFFLINE_RECORD');
+    }
+    if(effect.kind==='inventory'){
+      if(value.menuItemId)check(get('menu',String(value.menuItemId)),'The product linked to this stock item is unavailable.');
+      check(get('menu',String(value.menuItemId))?.tracking!=='service','Services cannot have linked inventory.','SERVICE_STOCK_FORBIDDEN');
+      if(value.supplierId)check(get('supplier',String(value.supplierId)),'The supplier linked to this stock item is unavailable.');
+      if(!effect.before&&value.menuItemId&&['prepared','resale'].includes(String(value.category)))check(!Object.values(projection.records).some(row=>row.kind==='inventory'&&row.id!==effect.id&&row.branchId===effect.branchId&&['prepared','resale'].includes(String(row.value.category))&&row.value.menuItemId===value.menuItemId),'Linked sale stock already exists for this product. Review the pending stock setup.','DUPLICATE_SALE_STOCK');
+      if(get('menu',String(value.menuItemId))?.tracking==='serial'){
+        check(value.unit==='pcs'&&['prepared','resale'].includes(String(value.category)),'Serialized devices require sale stock in pieces.','SERIAL_STOCK_REQUIRED');
+        const changesStock=!effect.before||value.quantity!==effect.before.quantity||value.unitCost!==effect.before.unitCost;
+        check(!changesStock||path==='/orders'||path.startsWith('/devices/units')||path==='/inventory'&&!effect.before&&value.quantity===0&&value.unitCost===0,'Manage serialized quantities and costs through device receipts and sales.','SERIAL_STOCK_REQUIRED');
+      }
+    }
+    if(effect.kind==='deviceUnit'){
+      const product=get('menu',String(value.menuItemId));
+      check(product?.tracking==='serial'&&product.stockMode==='prepared','The device product must use serial tracking.','INVALID_OFFLINE_RECORD');
+      check(!value.supplierId||get('supplier',String(value.supplierId)),'The supplier for this device is unavailable.','INVALID_OFFLINE_RECORD');
+      const others=Object.values(projection.records).filter(row=>row.kind==='deviceUnit'&&row.id!==effect.id);
+      if(value.serial)check(!others.some(row=>normalizedSerial(String(row.value.serial))===normalizedSerial(String(value.serial))),'This serial number was registered on another device.','DUPLICATE_SERIAL');
+      const imeis=[value.imei,value.imei2].filter(Boolean);
+      check(!others.some(row=>imeis.some(imei=>imei===row.value.imei||imei===row.value.imei2)),'This IMEI was registered on another device.','DUPLICATE_IMEI');
+      const operation=path.split('/').at(-1);
+      const eventType=!effect.before?'received':path==='/orders'?'sold':operation==='return'?'returned':operation==='writeoff'?'written-off':operation==='recover'?'restored':'updated';
+      const events=input.changes.filter(row=>row.kind==='deviceEvent'&&row.after?.deviceId===effect.id);
+      check(events.length===1&&events[0].after!.type===eventType,'A device change is missing its matching history entry.','INVALID_OFFLINE_RECORD');
+      const stock=Object.values(projection.records).find(row=>row.kind==='inventory'&&row.branchId===effect.branchId&&row.value.menuItemId===value.menuItemId&&['resale','prepared'].includes(String(row.value.category)));
+      const affectsStock=!effect.before||effect.before.status==='in-stock'||value.status==='in-stock';
+      check(stock&&(!affectsStock||input.changes.some(row=>row.kind==='inventory'&&row.id===stock.id)),'A device change is missing its stock record.','INVALID_OFFLINE_RECORD');
+      if(path==='/orders'){
+        const order=get('order',String(value.orderId));
+        const line=(order?.lines as Record<string,unknown>[]|undefined)?.find(line=>(line.devices as Record<string,unknown>[]|undefined)?.some(unit=>unit.deviceId===effect.id));
+        const snapshot=(line?.devices as Record<string,unknown>[]|undefined)?.find(unit=>unit.deviceId===effect.id);
+        check(order?.branchId===effect.branchId&&line?.menuItemId===value.menuItemId&&snapshot&&['serial','imei','imei2','condition','warrantyMonths'].every(key=>snapshot[key]===value[key])&&snapshot.warrantyUntil===value.warrantyUntil&&value.warrantyUntil===warrantyUntil(String(value.soldAt),Number(value.warrantyMonths)),'A sold device does not match its invoice and captured warranty.','INVALID_OFFLINE_RECORD');
+      }
+    }
+    if(effect.kind==='deviceEvent'){
+      const unit=get('deviceUnit',String(value.deviceId));
+      check(unit?.branchId===effect.branchId&&input.changes.some(row=>row.kind==='deviceUnit'&&row.id===value.deviceId),'A device history entry is missing its device change.','INVALID_OFFLINE_RECORD');
+      check(value.orderId===null||get('order',String(value.orderId))?.branchId===effect.branchId,'A device history entry refers to a missing invoice.','INVALID_OFFLINE_RECORD');
+    }
+    if(effect.kind==='repairJob'){
+      check(get('customer',String(value.customerId)),'The customer for this repair is unavailable.','INVALID_OFFLINE_RECORD');
+      const invoice=value.invoiceOrderId?get('order',String(value.invoiceOrderId)):undefined;
+      check(!value.invoiceOrderId||invoice?.repairJobId===effect.id&&invoice.branchId===effect.branchId&&invoice.customerId===value.customerId,'The repair invoice link does not match this job, customer and branch.','INVALID_OFFLINE_RECORD');
+      if(value.status==='collected')check(repairInvoiceSettled(invoice as unknown as Order|undefined),'Pay the repair invoice before marking the device collected.','REPAIR_PAYMENT_REQUIRED');
+      if(value.status==='cancelled')check(!invoice||invoice.status==='cancelled','Cancel the repair invoice before cancelling its job.','REPAIR_ALREADY_BILLED');
+    }
+    if(effect.kind==='supplier'&&!effect.before)check(value.balance===0,'A new supplier must start with zero unpaid purchases.','INVALID_OFFLINE_RECORD');
+    if(effect.kind==='purchase'){
+      check(get('supplier',String(value.supplierId)),'The supplier for this goods receipt is unavailable.');
+      check(input.changes.some(row=>row.kind==='supplier'&&row.id===value.supplierId),'The goods receipt is missing its supplier balance change.','INVALID_OFFLINE_RECORD');
+      for(const line of value.lines as Record<string,unknown>[]){
+        const stock=get('inventory',String(line.itemId));check(stock?.branchId===effect.branchId,'A goods receipt refers to stock outside this branch.','INVALID_OFFLINE_RECORD');
+        const changed=input.changes.find(row=>row.kind==='inventory'&&row.id===line.itemId);
+        check(changed&&(changed.before||path==='/devices/units')&&Math.abs(round(Number(changed.after!.quantity)-Number(changed.before?.quantity??0))-Number(line.quantity))<0.00001,'The goods receipt is missing its incoming stock quantity.','INVALID_OFFLINE_RECORD');
+      }
+    }
+    if(effect.kind==='supplierPayment'){
+      check(get('supplier',String(value.supplierId)),'The supplier for this payment is unavailable.');
+      check(input.changes.some(row=>row.kind==='supplier'&&row.id===value.supplierId),'The supplier payment is missing its balance change.','INVALID_OFFLINE_RECORD');
+    }
+    if(['attendance','staffTransaction','payroll'].includes(effect.kind))check(get('employee',String(value.employeeId))?.branchId===effect.branchId,'The employee for this record is missing or in another branch.','INVALID_OFFLINE_RECORD');
+    if(effect.kind==='attendance')check(effect.id===`attendance-${String(value.employeeId)}-${String(value.date)}`,'Attendance identity is invalid.','INVALID_OFFLINE_RECORD');
+    if(effect.kind==='staffTransaction'&&value.method==='payroll'){
+      const payroll=get('payroll',String(value.payrollId));
+      check(path==='/hr/payroll'&&payroll?.employeeId===value.employeeId&&payroll?.branchId===effect.branchId&&value.amount===payroll[value.account==='advance'?'advanceDeduction':'loanDeduction'],'Payroll recovery does not match the salary record.','INVALID_OFFLINE_RECORD');
+    }
+    if(effect.kind==='payroll'){
+      check(effect.id===`payroll-${String(value.employeeId)}-${String(value.period)}`,'Payroll identity is invalid.','INVALID_OFFLINE_RECORD');
+      const expense=input.changes.find(row=>row.kind==='expense'&&row.id===`${effect.id}-expense`);
+      check(expense?.after?.amount===value.gross&&expense?.after?.paymentMethod==='payroll','The payroll salary expense is missing or does not balance.','INVALID_OFFLINE_RECORD');
+      for(const account of ['advance','loan']){const amount=Number(value[account==='advance'?'advanceDeduction':'loanDeduction']);const recovered=input.changes.filter(row=>row.kind==='staffTransaction'&&row.after?.payrollId===effect.id&&row.after?.account===account).reduce((sum,row)=>sum+Number(row.after!.amount),0);check(recovered===amount,'A payroll recovery is missing or duplicated.','INVALID_OFFLINE_RECORD');}
+    }
+    if(effect.kind==='production'){
+      const target=input.changes.find(row=>row.kind==='inventory'&&row.after?.menuItemId===value.menuItemId&&Number(row.after!.quantity)>Number(row.before?.quantity));
+      check(target?.before&&round(Number(target.after!.quantity)-Number(target.before.quantity))===value.quantity,'The production batch is missing its prepared stock increase.','INVALID_OFFLINE_RECORD');
+      const ingredients=input.changes.filter(row=>row.kind==='inventory'&&row.before&&Number(row.after?.quantity)<Number(row.before.quantity));
+      const capturedCost=Math.round(ingredients.reduce((sum,row)=>sum+(Number(row.before!.quantity)-Number(row.after!.quantity))*Number(row.before!.unitCost),0));
+      const roundingTolerance=Math.ceil(ingredients.reduce((sum,row)=>sum+Number(row.before!.unitCost)*0.00005,0))+1;
+      check(ingredients.length>0&&Math.abs(capturedCost-Number(value.cost))<=roundingTolerance,'The production cost does not match its consumed ingredient costs.','INVALID_OFFLINE_RECORD');
+    }
+    if(effect.kind==='credit'){
+      check(get('customer',String(value.customerId)),'The customer for this loan entry is unavailable.');
+      if(value.type==='sale'){
+        const order=get('order',String(value.orderId));
+        check(order&&order.customerId===value.customerId&&(order.payments as Record<string,unknown>[]).some(payment=>`credit-${payment.id}`===value.id&&payment.method==='credit'&&payment.amount===value.amount),'The Customer Loan entry does not match a payment.','INVALID_OFFLINE_RECORD');
+      }
+    }
+    if(effect.kind==='movement')check(get('inventory',String(value.itemId)),'A stock movement refers to missing stock.');
+    if(effect.kind==='order'){
+      if(value.customerId)check(get('customer',String(value.customerId)),'The customer for this offline bill is unavailable.');
+      for(const payment of value.payments as Record<string,unknown>[])if(payment.method==='credit')check(get('credit',`credit-${payment.id}`),'A Customer Loan payment is missing its credit ledger.','INVALID_OFFLINE_RECORD');
+      if(value.repairJobId){const job=get('repairJob',String(value.repairJobId));check(job?.branchId===effect.branchId&&job.customerId===value.customerId&&job.invoiceOrderId===effect.id,'The invoice is missing its matching repair job link.','INVALID_OFFLINE_RECORD');
+        if(!effect.before)check(job!.labourCharge===0||(value.lines as Record<string,unknown>[]).some(line=>line.menuItemId==='tech-labour'&&line.quantity===1&&(line.service as Record<string,unknown>|undefined)?.reference===`Repair ${String(value.repairJobId)}`&&line.unitPrice===job!.labourCharge),'The quoted repair labour is missing from this invoice.','INVALID_OFFLINE_RECORD');
+      }
+      if(!effect.before)for(const line of value.lines as Record<string,unknown>[]){
+        const product=get('menu',String(line.menuItemId));
+        if(product?.tracking==='serial'){
+          const devices=line.devices as Record<string,unknown>[]|undefined;
+          check(devices?.length===line.quantity,'Serialized sales must include each serial or IMEI.','DEVICE_SELECTION_REQUIRED');
+          let cost=0;
+          for(const snapshot of devices!){const changed=input.changes.find(row=>row.kind==='deviceUnit'&&row.id===snapshot.deviceId);check(changed?.before?.status==='in-stock'&&changed.after?.status==='sold'&&changed.after.orderId===effect.id,'A serialized sale is missing its device allocation.','INVALID_OFFLINE_RECORD');cost+=Number(changed!.after!.unitCost);}
+          check(line.totalCost===cost,'The captured device cost does not match its serial ledger.','INVALID_OFFLINE_RECORD');
+        }else check(line.devices===undefined,'An ordinary product cannot contain device allocations.','INVALID_OFFLINE_RECORD');
+      }
+    }
+  }
+  const affectedDeviceProducts=new Set(input.changes.filter(effect=>effect.kind==='deviceUnit').map(effect=>`${effect.branchId}:${String(effect.after!.menuItemId)}`));
+  for(const stock of Object.values(projection.records).filter(row=>row.kind==='inventory'&&affectedDeviceProducts.has(`${row.branchId}:${String(row.value.menuItemId)}`))){
+    const units=Object.values(projection.records).filter(row=>row.kind==='deviceUnit'&&row.branchId===stock.branchId&&row.value.menuItemId===stock.value.menuItemId&&row.value.status==='in-stock');
+    check(stock.value.unit==='pcs'&&stock.value.quantity===units.length,'Serialized stock quantity does not match the available device ledger.','DEVICE_STOCK_CONFLICT');
+    stock.value={...stock.value,unitCost:units.length?Math.round(units.reduce((sum,row)=>sum+Number(row.value.unitCost),0)/units.length):0};
+  }
+  // The ledger is authoritative. Additive balance snapshots could overwrite a
+  // payment collected by another device while this one was disconnected.
+  const customerIds=new Set(input.changes.filter(value=>value.kind==='customer').map(value=>value.id));
+  for(const effect of input.changes)if(effect.kind==='credit')customerIds.add(String(effect.after!.customerId));
+  for(const customerId of customerIds){
+    const value=get('customer',customerId);if(!value)continue;
+    const balance=Object.values(projection.records).filter(value=>value.kind==='credit'&&value.value.customerId===customerId).reduce((sum,row)=>sum+(row.value.type==='sale'?1:-1)*Number(row.value.amount),0);
+    check(Number.isSafeInteger(balance),'The merged Customer Loan ledger is invalid.','INVALID_OFFLINE_RECORD');
+    if(balance<0){
+      if(!input.offline)fail('Collection exceeds the current outstanding customer balance.','COLLECTION_EXCEEDS_BALANCE');
+      warn('A customer paid on more than one disconnected device. All collections are saved; review the customer advance balance.');
+    }
+    projection.records[recordKey('customer',customerId)]={kind:'customer',id:customerId,branchId:null,value:{...value,balance}};
+  }
+  if(warnings.length){
+    const branchId=input.changes.find(value=>value.branchId)?.branchId??String(projection.metadata.activeBranchId??'b1');
+    const auditId=`offline-${createHash('sha256').update(JSON.stringify([input.deviceId,input.transactionId])).digest('hex')}`;
+    const audit:CloudChange={kind:'audit',id:auditId,branchId,value:{id:auditId,branchId,action:'offline.reconciliation-review',actor:'POS offline sync',detail:warnings.join(' ')+(conflicts.length?`\nConflicting field values: ${JSON.stringify(conflicts)}`:''),createdAt:new Date().toISOString()}};
+    projection.records[recordKey('audit',auditId)]=audit;
+  }
+  return {ok:true,transactionId:input.transactionId,warnings};
+}

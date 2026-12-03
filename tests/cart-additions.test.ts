@@ -1,0 +1,9 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {addCartProduct} from '../src/lib/cart-additions';
+import type {CartLine,MenuItem} from '../shared/types';
+import type {DeviceUnit} from '../shared/electronics';
+const item={id:'part',name:'Battery',tracking:'quantity',price:250000} as MenuItem;
+test('ordinary parts add directly without a service fee and retain their notes and discounts',()=>{let lines=addCartProduct([],item,[]).lines;lines[0].note='Battery replacement';lines[0].discount=100;lines=addCartProduct(lines,item,[]).lines;assert.equal(lines[0].quantity,2);assert.equal(lines[0].service,undefined);assert.equal(lines[0].note,'Battery replacement');assert.equal(lines[0].discount,100);});
+test('serialized product clicks select different available units and preserve reservations',()=>{const product={...item,id:'phone',tracking:'serial'} as MenuItem;const units=[{id:'b',menuItemId:'phone',status:'in-stock',createdAt:'2026-01-02'},{id:'a',menuItemId:'phone',status:'in-stock',createdAt:'2026-01-01'}] as DeviceUnit[];let lines:CartLine[]=[];lines=addCartProduct(lines,product,units).lines;lines=addCartProduct(lines,product,units).lines;assert.deepEqual(lines[0].deviceIds,['a','b']);assert.equal(lines[0].quantity,2);const result=addCartProduct(lines,product,units);assert.equal(result.lines,lines);assert.ok(result.error);});
+test('labour is optional and creates an editable zero charge without affecting a parts-only cart',()=>{const parts=addCartProduct([],item,[]).lines;const labour={...item,id:'tech-labour',tracking:'service',flexibleService:true,price:0} as MenuItem;const lines=addCartProduct(parts,labour,[]).lines;assert.equal(lines.length,2);assert.equal(lines[1].service?.amount,0);assert.equal(parts.length,1);assert.equal(parts[0].service,undefined);});
