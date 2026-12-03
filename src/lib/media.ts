@@ -1,3 +1,4 @@
+import {isDemoWorkspace} from './demo-mode';
 import type {CatalogPhotoCredit} from '../../shared/product-photo-catalog';
 import {MAX_MEDIA_BYTES, assertMediaPayload, imageDimensions, type MediaInput, type MediaResponse, type ProductImageMime} from '../../shared/media';
 import {api} from './api';
@@ -76,7 +77,7 @@ let retryAfter = 0;
 export function syncLocalProductPhotos(options: {explicit?: boolean} = {}): Promise<PhotoUploadStatus> {
   if (uploadJob) return uploadJob;
   uploadJob = (async () => {
-    if (!isDeviceWorkspace() || typeof window === 'undefined') return {connected: false, uploaded: 0, pending: 0};
+    if (isDemoWorkspace || !isDeviceWorkspace() || typeof window === 'undefined') return {connected: false, uploaded: 0, pending: 0};
     const origin = window.location.origin;
     const marker = (id: string) => `photo-uploaded:${origin}:${id}`;
     // Enumerate keys first: focus/online checks must not load an entire photo library.

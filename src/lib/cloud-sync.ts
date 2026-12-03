@@ -1,3 +1,4 @@
+import {isDemoWorkspace} from './demo-mode';
 import {CLOUD_MONITOR_KINDS,type CloudChange,type CloudEnrollmentResult} from '../../shared/cloud-monitor';
 import {localDb,type LocalDatabase,type LocalChange} from './local/db';
 import {getLocalUser} from './local/auth';
@@ -141,6 +142,7 @@ export async function disconnectDeviceCloud(options:Options={}){
   await db.metadata.delete(key);changed();
 }
 export async function syncDeviceCloud(options:Options={}):Promise<CloudSyncState|null>{
+  if (isDemoWorkspace) return null;
   const db=options.db??localDb,request=options.fetch??fetch;
   // An unpaired device never receives a write grant from a background sync.
   if(!await db.metadata.get(key))return null;

@@ -1,5 +1,6 @@
 import {useSyncExternalStore} from 'react';
 import type {Settings} from '../../shared/types';
+import {demoStorageKey} from './demo-mode';
 
 export const shortcutActions=[
   {id:'search',label:'Search products',group:'Point of sale',defaultKey:'F2'},
@@ -22,7 +23,7 @@ export const shortcutActions=[
 export type ShortcutAction=typeof shortcutActions[number]['id'];
 export type ReceiptLayout=Pick<Settings,'receiptPaperWidthMm'|'receiptContentWidthMm'|'receiptMarginMm'|'receiptOffsetMm'|'receiptFontSize'>;
 export interface DevicePreferences{fontScale:number;shortcuts:Record<ShortcutAction,string>;receipt:Partial<ReceiptLayout>}
-const key='tech-pos-device-preferences';
+const key=demoStorageKey('tech-pos-device-preferences');
 const defaults:DevicePreferences={fontScale:1,shortcuts:Object.fromEntries(shortcutActions.map(action=>[action.id,action.defaultKey])) as Record<ShortcutAction,string>,receipt:{}};
 let current:DevicePreferences=read();
 function read():DevicePreferences{try{const stored=JSON.parse(localStorage.getItem(key)||'null');return {fontScale:Math.min(1.4,Math.max(.9,Number(stored?.fontScale)||1)),shortcuts:{...defaults.shortcuts,...stored?.shortcuts},receipt:stored?.receipt||{}};}catch{return structuredClone(defaults);}}

@@ -1,15 +1,18 @@
+import {demoStorageKey, isDemoWorkspace} from './demo-mode';
 import {useSyncExternalStore} from 'react';
 import {sharedCloudSource} from './cloud-shared';
 
 export type WorkspaceMode = 'hub' | 'device';
-const modeKey = 'tech-workspace-mode';
+const modeKey = demoStorageKey('tech-workspace-mode');
 let selected: WorkspaceMode = readSavedWorkspaceMode() || 'device';
 
 export function readSavedWorkspaceMode(): WorkspaceMode | null {
+  if (isDemoWorkspace) return 'device';
   try {const value=localStorage.getItem(modeKey);return value==='hub'||value==='device'?value:null;} catch {return null;}
 }
 export function isDeviceWorkspace(){return selected==='device'&&!sharedCloudSource();}
 export function setWorkspaceMode(mode:WorkspaceMode){
+  if (isDemoWorkspace) return;
   selected=mode;
   try {localStorage.setItem(modeKey,mode);} catch {/* IndexedDB remains the system of record. */}
   if(typeof window!=='undefined')window.dispatchEvent(new Event('workspace-mode-change'));

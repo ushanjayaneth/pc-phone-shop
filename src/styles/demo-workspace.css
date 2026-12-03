@@ -1,0 +1,29 @@
+.demo-workspace-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.demo-workspace-notice > span, .demo-workspace-notice > div:not(.modal-backdrop) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.demo-workspace-notice small { color: var(--muted); }
+.app .demo-workspace-notice {
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+.app .demo-workspace-notice .button-small {
+  color: var(--text);
+  background: var(--shop-tint);
+  border-color: var(--line);
+}
+.app .demo-workspace-notice .button-small:hover { border-color: var(--mint); }
+.app .demo-workspace-notice > div > button.button-small { color: var(--danger); }
+.sidebar-footer .demo-entry-link { width: 100%; margin-bottom: 8px; color: var(--text); }
+.sidebar-folded .sidebar-footer .demo-entry-link { font-size: 0; gap: 0; }
+.login-bottom .demo-entry-link { color: inherit; }

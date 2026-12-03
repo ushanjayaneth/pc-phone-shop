@@ -1,4 +1,5 @@
 import type {ReceiptLine} from '../../shared/receipt';
+import {demoStorageKey} from './demo-mode';
 export interface PrinterPreference {
   selectedPrinterId: string;
   selectedPrinterName: string;
@@ -10,7 +11,7 @@ const emptyPreference: PrinterPreference = {selectedPrinterId: '', selectedPrint
 
 export function loadPrinterPreference(branchId: string): PrinterPreference {
   try {
-    const saved = JSON.parse(localStorage.getItem(`tech-printer-${branchId}`) || '{}') as Partial<PrinterPreference>;
+    const saved = JSON.parse(localStorage.getItem(demoStorageKey(`tech-printer-${branchId}`)) || '{}') as Partial<PrinterPreference>;
     return {
       selectedPrinterId: typeof saved.selectedPrinterId === 'string' ? saved.selectedPrinterId.slice(0, 120) : '',
       selectedPrinterName: typeof saved.selectedPrinterName === 'string' ? saved.selectedPrinterName.slice(0, 240) : '',
@@ -21,7 +22,7 @@ export function loadPrinterPreference(branchId: string): PrinterPreference {
 }
 
 export function savePrinterPreference(branchId: string, preference: PrinterPreference) {
-  localStorage.setItem(`tech-printer-${branchId}`, JSON.stringify(preference));
+  localStorage.setItem(demoStorageKey(`tech-printer-${branchId}`), JSON.stringify(preference));
 }
 
 export interface HIDInputReportLike extends Event {data: DataView; reportId: number}
@@ -100,12 +101,12 @@ function safeProfile(value: unknown, role: PeripheralRole): PeripheralProfile {
 }
 export function loadHardwarePreference(branchId: string): HardwarePreference {
   let value: Partial<HardwarePreference> = {};
-  try {value = JSON.parse(localStorage.getItem(`tech-hardware-${branchId}`) || '{}') || {};} catch {/* A new profile can still be connected. */}
+  try {value = JSON.parse(localStorage.getItem(demoStorageKey(`tech-hardware-${branchId}`)) || '{}') || {};} catch {/* A new profile can still be connected. */}
   const newClientId = () => globalThis.crypto?.randomUUID?.() || `device-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
   return {version: 1, clientId: typeof value.clientId === 'string' && /^[a-zA-Z0-9-]{8,80}$/.test(value.clientId) ? value.clientId : newClientId(), printer: safeProfile(value.printer, 'printer'), scanner: safeProfile(value.scanner, 'scanner')};
 }
 export function saveHardwarePreference(branchId: string, preference: HardwarePreference) {
-  localStorage.setItem(`tech-hardware-${branchId}`, JSON.stringify({...preference, version: 1, printer: safeProfile(preference.printer, 'printer'), scanner: safeProfile(preference.scanner, 'scanner')}));
+  localStorage.setItem(demoStorageKey(`tech-hardware-${branchId}`), JSON.stringify({...preference, version: 1, printer: safeProfile(preference.printer, 'printer'), scanner: safeProfile(preference.scanner, 'scanner')}));
 }
 export function validateBluetoothUuid(value: string): string {
   const normalized = value.trim().toLowerCase();

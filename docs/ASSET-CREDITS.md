@@ -1,6 +1,6 @@
 # Asset credits
 
-Technology illustrations in `public/images/tech/` and the chip mark in `public/icons/tech.svg` are original SVG drawings included with this template. PNG app icons are deterministic browser renders of that chip mark. No remote product-image service is required.
+Technology illustrations in `public/images/tech/` and the computer and phone mark in `public/icon.svg` are original SVG drawings. Run `node scripts/prepare-icons.mjs` with Chrome installed to render the transparent PNG app icons.
 
 The interface uses Lucide icons and Inter from their installed packages. Retain those packages' license notices when redistributing. Uploaded customer/product photos remain the responsibility of the shop using them.
 

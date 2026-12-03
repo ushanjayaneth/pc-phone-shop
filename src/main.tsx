@@ -8,5 +8,6 @@ import './styles/management.css';
 import './styles/responsive.css';
 import './styles/retail.css';
 import './styles/tech.css';
+import './styles/tech-theme.css';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><App/></React.StrictMode>);

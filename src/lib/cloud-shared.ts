@@ -1,9 +1,10 @@
+import {isDemoWorkspace} from './demo-mode';
 import {cloudRuntimeApi} from './cloud-runtime';
 
 const sourceChanged='cloud-workspace-open';
 
 export function sharedCloudSource():string|null {
-  if(typeof location==='undefined')return null;
+  if(isDemoWorkspace||typeof location==='undefined')return null;
   const value=new URLSearchParams(location.search).get('shared');
   return value&&/^[A-Za-z0-9_-]{1,160}$/.test(value)?value:null;
 }

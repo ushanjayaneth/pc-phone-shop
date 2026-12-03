@@ -1,7 +1,8 @@
+import {isDemoWorkspace} from './demo-mode';
 import Dexie, {type EntityTable} from 'dexie';
 import type {Snapshot,CartLine,Order} from '../../shared/types';
 export interface Draft {id:string;lines:CartLine[];type:Order['type'];priceMode?:'retail'|'wholesale';tableId:string;customerId?:string;heldBillId?:string;repairJobId?:string;heldBillUpdatedAt?:string;note:string;discount:number;commandId:string;updatedAt:string}
-export const browserDb = new Dexie('demo-tech-device') as Dexie & {
+export const browserDb = new Dexie(isDemoWorkspace ? 'demo-tech-device-practice' : 'demo-tech-device') as Dexie & {
   snapshots: EntityTable<{id:string;data:Snapshot;savedAt:string},'id'>;
   drafts: EntityTable<Draft,'id'>;
 };

@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [react(), VitePWA({
     registerType: 'prompt',
     injectRegister: false,
-    includeAssets: ['icon.svg', 'icons/tech.svg', 'icons/app-icon-192.png', 'icons/app-icon-512.png', 'icons/maskable-512.png', 'icons/apple-touch-icon.png'],
+    includeAssets: ['icon.svg', 'icons/app-icon-192.png', 'icons/app-icon-512.png', 'icons/apple-touch-icon.png', 'icons/favicon-32.png'],
     manifest: {
       name: 'DEMO TECH - Phone, PC & communication POS', short_name: 'DEMO TECH',
       description: 'Device sales, serial tracking, warranties, repairs and communication services',
@@ -16,12 +16,11 @@ export default defineConfig({
       icons: [
         {src:'/icons/app-icon-192.png',sizes:'192x192',type:'image/png',purpose:'any'},
         {src:'/icons/app-icon-512.png',sizes:'512x512',type:'image/png',purpose:'any'},
-        {src:'/icons/maskable-512.png',sizes:'512x512',type:'image/png',purpose:'maskable'},
       ],
     },
     workbox: {
       clientsClaim: true,
-      globPatterns:['**/*.{js,css,html,svg,jpg,png}'], globIgnores:['**/icons/app-icon-source.png'], maximumFileSizeToCacheInBytes: 4_000_000,
+      globPatterns:['**/*.{js,css,html,svg,jpg,png}'], maximumFileSizeToCacheInBytes: 4_000_000,
       navigateFallbackDenylist:[/^\/api\//], cleanupOutdatedCaches:true,
       runtimeCaching:[{
         // Offline startup can use system fonts until the optional webfonts load.

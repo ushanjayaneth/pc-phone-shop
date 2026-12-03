@@ -146,9 +146,18 @@ test('repair intake hands labour to POS, bills a part and allows collection afte
   await expect(page.getByRole('heading', {name: /Point of sale/, level: 1})).toBeVisible();
   await expect(page.locator('.order-panel')).toContainText('2,500.00');
   await page.getByRole('button', {name: 'Add Phone screen replacement part', exact: true}).click();
+  await nav(page, 'Repairs');
+  await page.getByRole('row').filter({hasText: 'Tech Repair Customer'}).getByRole('button', {name: 'Bill at POS', exact: true}).click();
+  await expect(page.locator('.order-panel')).toContainText('11,000.00');
   const receipt = await pay(page, '11,000.00'); await receipt.getByRole('button', {name: 'Close', exact: true}).click();
   const [job] = await records(page, 'repairJob'), [order] = await records(page, 'order'); expect(job.invoiceOrderId).toBe(order.id); expect(order.repairJobId).toBe(job.id);
-  await nav(page, 'Repairs'); await page.getByRole('row').filter({hasText: 'Tech Repair Customer'}).getByRole('button', {name: 'View / edit', exact: true}).click();
+  await nav(page, 'Repairs');
+  const billedRow = page.getByRole('row').filter({hasText: 'Tech Repair Customer'});
+  await billedRow.getByRole('button', {name: 'Open invoice', exact: true}).click();
+  const linkedReceipt = page.getByRole('dialog', {name: 'Order receipt', exact: true});
+  await expect(linkedReceipt).toContainText('11,000.00');
+  await linkedReceipt.getByRole('button', {name: 'Close', exact: true}).click();
+  await billedRow.getByRole('button', {name: 'View / edit', exact: true}).click();
   const repair = page.getByRole('dialog', {name: 'Repair job', exact: true}); await repair.getByLabel('Repair status', {exact: true}).selectOption('collected');
   await repair.getByRole('button', {name: 'Save repair', exact: true}).click(); await expect(repair).toHaveCount(0);
   expect((await records(page, 'repairJob'))[0].status).toBe('collected');
@@ -164,6 +173,38 @@ test('live keyboard scanner adds product barcodes and individual IMEIs directly 
   await expect(page.locator('.order-total')).toContainText('66,400.00');
   const receipt=await pay(page,'66,400.00');await expect(receipt).toContainText('990000000000026');
   const [order]=await records(page,'order');expect(order.lines).toHaveLength(2);expect(order.lines.find((line:any)=>line.menuItemId==='tech-phone').devices).toHaveLength(1);
+});
+
+test('offline keyboard checkout records a single payment and prints from a closed shift', async ({page, context}) => {
+  await page.addInitScript(() => {
+    window.print = () => {
+      const root = document.documentElement;
+      root.dataset.prints = String(Number(root.dataset.prints || 0) + 1);
+    };
+  });
+  await setup(page);
+  await nav(page, 'Day end');
+  await page.getByRole('button', {name: 'Close & reconcile', exact: true}).click();
+  const shift = page.getByRole('dialog', {name: 'Close & reconcile shift', exact: true});
+  await shift.getByLabel(/^Counted cash \(LKR\)/).fill('0');
+  await shift.getByRole('button', {name: /^Close shift/}).click();
+  await expect(shift).toBeHidden();
+  await nav(page, 'Point of sale');
+  await cache(page);
+  await context.setOffline(true);
+
+  await page.getByRole('button', {name: 'Add USB-C fast charge cable', exact: true}).click();
+  await page.keyboard.press('Enter');
+  const payment = page.getByRole('dialog', {name: 'Take payment', exact: true});
+  await expect(payment.getByText('Opening cash float (LKR)', {exact: true})).toBeVisible();
+  await payment.getByLabel('Opening cash float (LKR)').fill('200');
+  await page.keyboard.press('Enter');
+  const receipt = page.getByRole('dialog', {name: 'Order receipt', exact: true});
+  await expect(receipt).toContainText('1,500.00');
+  await expect(page.locator('html')).toHaveAttribute('data-prints', '1');
+  const [order] = await records(page, 'order');
+  expect(order.paid).toBe(150000);
+  expect(order.payments).toHaveLength(1);
 });
 
 test('authorized USB printer reconnects after reload and sends the actual receipt through ESC/POS',async({page})=>{
@@ -196,7 +237,7 @@ test('authorized USB printer reconnects after reload and sends the actual receip
   const receipt=await pay(page,'1,500.00');await receipt.getByRole('button',{name:'Print receipt',exact:true}).click();
   await expect.poll(()=>page.evaluate(()=>(window as any).__usbWrites.length)).toBeGreaterThan(0);
   const output=await page.evaluate(()=>new TextDecoder().decode(Uint8Array.from((window as any).__usbWrites.flat())));
-  expect(output).toContain('USB-C fast charge cable');expect(output).toContain('TOTAL: Rs. 1,500.00');
+  expect(output).toContain('USB-C fast charge cable');expect(output).toMatch(/TOTAL +Rs\. 1,500\.00/);
   await page.screenshot({path:'artifacts/tech-hardware-connected.png',fullPage:true});
 });
 

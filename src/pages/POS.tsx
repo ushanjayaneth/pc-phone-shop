@@ -280,15 +280,24 @@ export default function POS({
       .then(()=>setDraftSaveError(''))
       .catch(()=>setDraftSaveError('This draft could not be saved on this device. Keep this page open and free storage before leaving.'));
   }, [currentDraft]);
+  const menuById = useMemo(() => new Map(pricedMenu.map(item => [item.id, item])), [pricedMenu]);
+  const searchIndex = useMemo(() => {
+    const serialsByProduct = new Map<string, string[]>();
+    for (const unit of data.deviceUnits ?? []) {
+      const values = serialsByProduct.get(unit.menuItemId) ?? [];
+      values.push(unit.serial, unit.imei, unit.imei2);
+      serialsByProduct.set(unit.menuItemId, values);
+    }
+    return new Map(pricedMenu.map(item => [
+      item.id,
+      [item.name, item.brand, item.model, item.description, item.barcode, item.sku,
+        ...(serialsByProduct.get(item.id) ?? [])].filter(Boolean).join(' ').toLowerCase(),
+    ]));
+  }, [pricedMenu, data.deviceUnits]);
+  const searchText = search.trim().toLowerCase();
   const items = pricedMenu
-    .filter(
-      (i) =>
-        (category === "all" || i.categoryId === category) &&
-        `${i.name} ${i.description}`
-          .concat(` ${i.barcode || ""} ${i.sku || ""} ${(data.deviceUnits??[]).filter(unit=>unit.menuItemId===i.id).map(unit=>`${unit.serial} ${unit.imei} ${unit.imei2}`).join(' ')}`)
-          .toLowerCase()
-          .includes(search.toLowerCase()),
-    )
+    .filter(item => (category === "all" || item.categoryId === category) &&
+      (searchIndex.get(item.id)?.includes(searchText) ?? false))
     .sort((a, b) =>
       sort === "price-low"
         ? a.price - b.price
@@ -301,7 +310,7 @@ export default function POS({
   const cart = lines
     .map((line) => ({
       ...line,
-      item: (()=>{const item=pricedMenu.find(i=>i.id===line.menuItemId);return item&&line.service?{...item,price:line.service.amount}:item!;})(),
+      item: (()=>{const item=menuById.get(line.menuItemId);return item&&line.service?{...item,price:line.service.amount}:item!;})(),
     }))
     .filter((line) => line.item);
   const quantity = cart.length;
@@ -599,7 +608,7 @@ export default function POS({
       {repairJobId&&<div className="notice-banner" role="status">Repair invoice · Add spare parts and optional labour to this bill.</div>}
       {quantityItem&&<NumberPad title="Item quantity" value={String(cart.find(line=>line.menuItemId===quantityItem)?.quantity??1)} decimal={isWeightedUnit(pricedMenu.find(item=>item.id===quantityItem)?.saleUnit)} precision={3} min={isWeightedUnit(data.menu.find(item=>item.id===quantityItem)?.saleUnit) ? .001 : 1} max={1000} onClose={()=>setQuantityItem(null)} onConfirm={value=>{const count=Number(value);const item=data.menu.find(item=>item.id===quantityItem);if(!item)return;setLines(previous=>previous.some(line=>line.menuItemId===quantityItem)?previous.map(line=>line.menuItemId===quantityItem?{...line,quantity:count,discount:Math.min(line.discount||0,lineAmount(item.price,count))}:line):[...previous,{menuItemId:item.id,quantity:count,note:''}]);setQuantityItem(null);}}/>}
       {draftSaveError&&<div className="error-message" role="alert">{draftSaveError}</div>}
-      <div className="page-heading">
+      <div className="page-heading tech-register-heading">
         <div>
           <div className="eyebrow">
             <span className="status-dot" /> YOUR COUNTER, UNDER CONTROL
